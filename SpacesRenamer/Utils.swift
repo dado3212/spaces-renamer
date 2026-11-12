@@ -15,8 +15,8 @@ class Utils {
   
   static let escapeKey: UInt16 = 0x35
 
-  // The names and the layout live in WindowManager's domain, which the plugin can read from
-  // WindowManager's sandbox. Setting them notifies the plugin.
+  // The names live in WindowManager's domain, which the plugin can read from WindowManager's
+  // sandbox. Setting them notifies the plugin.
   static let store = UserDefaults(suiteName: "com.apple.WindowManager")!
 
   // Space UUID to name
@@ -30,17 +30,16 @@ class Utils {
     }
   }
 
-  // The displays and their spaces, from CGSCopyManagedDisplaySpaces
-  static var monitors: [NSDictionary] {
-    get {
-      return store.array(forKey: "SpacesRenamerMonitors") as? [NSDictionary] ?? []
-    }
-    set {
-      store.set(newValue, forKey: "SpacesRenamerMonitors")
-      // True when "Displays have separate Spaces" is off, so desktops are numbered across displays.
-      store.set(UserDefaults(suiteName: "com.apple.spaces")?.bool(forKey: "spans-displays") ?? false, forKey: "SpacesRenamerSpansDisplays")
-      notifyPlugin()
-    }
+  // The displays and their spaces, from CGSCopyManagedDisplaySpaces. The plugin reads them itself.
+  static var monitors: [NSDictionary] = []
+
+  // True when "Displays have separate Spaces" is off, so desktops are numbered across displays.
+  // WindowManager's sandbox can't read com.apple.spaces, so the plugin reads this copy.
+  static func publishSpansDisplays() {
+    let spans = UserDefaults(suiteName: "com.apple.spaces")?.bool(forKey: "spans-displays") ?? false
+    guard store.object(forKey: "SpacesRenamerSpansDisplays") as? Bool != spans else { return }
+    store.set(spans, forKey: "SpacesRenamerSpansDisplays")
+    notifyPlugin()
   }
 
   private static func notifyPlugin() {

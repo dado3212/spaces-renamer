@@ -68,8 +68,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   // Runs when a space is moved or switched, which confirms that the current list is in the right order
   @objc func updateActiveSpaces() {
     let info = CGSCopyManagedDisplaySpaces(conn) as! [NSDictionary]
+    Utils.publishSpansDisplays()
 
-    // Only update the layout/window if it's changed
+    // Only update the window if the layout changed
     if (info as NSArray) != (Utils.monitors as NSArray) {
       Utils.monitors = info
 

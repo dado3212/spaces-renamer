@@ -15,6 +15,10 @@
 #import <dlfcn.h>
 #import <unistd.h>
 
+// The displays and their spaces, from the window server.
+extern int _CGSDefaultConnection(void);
+extern CFArrayRef CGSCopyManagedDisplaySpaces(int connection);
+
 static char NATIVE_STRING;
 static char NATIVE_WIDTHS;
 static char REQUESTED_WIDTH;
@@ -28,7 +32,6 @@ static char RETRYING;
 // names and the layout here and the plugin writes its status.
 #define prefsDomain @"com.apple.WindowManager"
 #define namesKey @"SpacesRenamerNames"
-#define monitorsKey @"SpacesRenamerMonitors"
 // com.apple.spaces' spans-displays, published by the app: true when desktops are numbered across displays.
 #define spansDisplaysKey @"SpacesRenamerSpansDisplays"
 #define statusKey @"SpacesRenamerWindowManagerPlugin"
@@ -36,6 +39,8 @@ static char RETRYING;
 
 static NSDictionary *customNames;
 static NSArray *listOfMonitors;
+// Per display UUID, whether its desktops are numbered after the previous displays'.
+static NSMutableDictionary<NSString *, NSNumber *> *numberedAcross;
 static NSMutableDictionary *pluginStatus;
 static NSHashTable<CATextLayer *> *knownLabels;
 static NSHashTable<CALayer *> *knownBars;
@@ -66,9 +71,26 @@ static void saveStatus(void) {
 static void loadNames(void) {
   CFPreferencesAppSynchronize((__bridge CFStringRef)prefsDomain);
   id names = getPreference(namesKey);
-  id monitors = getPreference(monitorsKey);
   customNames = [names isKindOfClass:[NSDictionary class]] ? names : @{};
-  listOfMonitors = [monitors isKindOfClass:[NSArray class]] ? monitors : @[];
+}
+
+static void overrideAll(void);
+static CFTimeInterval layoutTime;
+
+// Reads the displays and their spaces from the window server, at most once a frame. The copy the
+// app publishes can lag by seconds while spaces are rearranged in Mission Control.
+static void refreshLayout(void) {
+  CFTimeInterval now = CACurrentMediaTime();
+  if (now - layoutTime < 1.0 / 60) return;
+  layoutTime = now;
+  NSArray *layout = CFBridgingRelease(CGSCopyManagedDisplaySpaces(_CGSDefaultConnection()));
+  if (![layout isKindOfClass:[NSArray class]] || [layout isEqual:listOfMonitors]) return;
+  BOOL changed = listOfMonitors != nil;
+  listOfMonitors = layout;
+  // Learned again from the labels for the new layout.
+  numberedAcross = [NSMutableDictionary dictionary];
+  // Labels that WindowManager doesn't retitle need the new layout too.
+  if (changed) dispatch_async(dispatch_get_main_queue(), ^{ overrideAll(); });
 }
 
 // The number in WindowManager's title for a desktop, in Apple's localized format: "Desktop" for a
@@ -137,7 +159,20 @@ static NSArray *getDesktops(NSDictionary *monitor) {
   return desktops;
 }
 
-static NSDictionary *getSpace(NSDictionary *monitor, NSInteger number) {
+// The desktops on the displays before this one in the layout.
+static NSInteger getDesktopOffset(NSDictionary *monitor) {
+  NSInteger offset = 0;
+  for (id candidate in listOfMonitors) {
+    if (candidate == monitor) break;
+    if ([candidate isKindOfClass:[NSDictionary class]]) offset += getDesktops(candidate).count;
+  }
+  return offset;
+}
+
+// The space for the desktop numbered `number` on a display. Sets `undecided` while it isn't known
+// yet whether that display numbers its desktops from 1 or after the previous displays'.
+static NSDictionary *getSpace(NSDictionary *monitor, NSString *display, NSInteger number, BOOL *undecided) {
+  *undecided = NO;
   // Desktops are numbered across displays when the displays share spaces.
   id spans = getPreference(spansDisplaysKey);
   NSArray *spaces;
@@ -148,14 +183,47 @@ static NSDictionary *getSpace(NSDictionary *monitor, NSInteger number) {
         [all addObjectsFromArray:getDesktops(candidate)];
     }
     spaces = all;
-  } else spaces = getDesktops(monitor);
+  } else {
+    // WindowManager can number them across displays even when the displays don't share spaces, so
+    // that a second display's first desktop is "Desktop 3". The labels show which: numbered per
+    // display, a display's first desktop is "Desktop 1"; numbered across displays, its last is
+    // higher than its count of desktops.
+    spaces = getDesktops(monitor);
+    NSInteger offset = getDesktopOffset(monitor);
+    if (offset && display) {
+      if (number > (NSInteger)spaces.count) numberedAcross[display] = @YES;
+      else if (number == 1) numberedAcross[display] = @NO;
+      NSNumber *across = numberedAcross[display];
+      if (!across) {
+        *undecided = YES;
+        return nil;
+      }
+      if (across.boolValue) number -= offset;
+    }
+  }
   return number > 0 && number <= (NSInteger)spaces.count ? spaces[number - 1] : nil;
 }
 
-static NSString *getCustomName(NSDictionary *monitor, NSInteger number) {
-  id uuid = getSpace(monitor, number)[@"uuid"];
+static NSString *getCustomName(NSDictionary *space) {
+  id uuid = space[@"uuid"];
   id custom = [uuid isKindOfClass:[NSString class]] ? customNames[uuid] : nil;
   return [custom isKindOfClass:[NSString class]] && [custom length] ? custom : nil;
+}
+
+// Whether some display has a custom name for the desktop numbered `number`, counting from 1 on each
+// display or across them.
+static BOOL isNamed(NSInteger number) {
+  NSInteger offset = 0;
+  for (id monitor in listOfMonitors) {
+    if (![monitor isKindOfClass:[NSDictionary class]]) continue;
+    NSArray *desktops = getDesktops(monitor);
+    for (NSNumber *index in @[@(number - 1), @(number - 1 - offset)]) {
+      NSInteger i = index.integerValue;
+      if (i >= 0 && i < (NSInteger)desktops.count && getCustomName(desktops[i])) return YES;
+    }
+    offset += desktops.count;
+  }
+  return NO;
 }
 
 // The unexpanded bar: each container sits in "SpacesBar" and shows only its label. WindowManager
@@ -274,7 +342,8 @@ static void refreshFrames(CALayer *bar) {
 
 // WindowManager draws a container before adding it to the bar, when its display isn't known yet,
 // and fades from that drawing to the bar. This hides those labels so it doesn't show the old
-// Desktop 1 while loading in.
+// Desktop 1 while loading in. Labels also stay hidden until it's known how their display numbers
+// its desktops.
 static void hideHolder(CALayer *holder, BOOL hide) {
   NSNumber *opacity = objc_getAssociatedObject(holder, &HIDDEN_OPACITY);
   if (hide == (opacity != nil)) return;
@@ -301,20 +370,16 @@ static BOOL overrideTextLayer(CATextLayer *label) {
   // Reused layers may now show full-screen apps. Restore the host's own title.
   NSString *desired = original;
   if (number) {
+    refreshLayout();
     NSString *display = getDisplayUUID(container);
     NSDictionary *monitor = getMonitor(display);
-    if (!monitor) {
-      if (!display) {
-        for (id candidate in listOfMonitors) {
-          if ([candidate isKindOfClass:[NSDictionary class]] && getCustomName(candidate, number)) {
-            hideHolder(label.superlayer, YES);
-            break;
-          }
-        }
-      }
+    BOOL undecided = NO;
+    NSDictionary *space = monitor ? getSpace(monitor, display, number, &undecided) : nil;
+    if (!monitor || undecided) {
+      if ((!display || undecided) && isNamed(number)) hideHolder(label.superlayer, YES);
       return NO;
     }
-    desired = getCustomName(monitor, number) ?: original;
+    desired = getCustomName(space) ?: original;
   }
   hideHolder(label.superlayer, NO);
   BOOL renamed = ![desired isEqual:original];
@@ -362,6 +427,13 @@ static void overrideTextLayers(CALayer *root) {
     if (!overrideTextLayer(label)) retryOverride(label, 60);
   }
   for (CALayer *child in root.sublayers) overrideTextLayers(child);
+}
+
+static void overrideAll(void) {
+  for (CATextLayer *label in knownLabels.allObjects) {
+    if (!overrideTextLayer(label)) retryOverride(label, 60);
+  }
+  for (CALayer *bar in knownBars.allObjects) refreshFrames(bar);
 }
 
 static void hookedSetString(id self, SEL selector, id string) {
@@ -475,10 +547,7 @@ __attribute__((constructor)) static void pluginLoaded(void) {
       notify_register_dispatch(namesChangedNotification, &token, dispatch_get_main_queue(), ^(int ignored) {
         (void)ignored;
         loadNames();
-        for (CATextLayer *label in knownLabels.allObjects) {
-          if (!overrideTextLayer(label)) retryOverride(label, 60);
-        }
-        for (CALayer *bar in knownBars.allObjects) refreshFrames(bar);
+        overrideAll();
       });
     };
     if ([NSThread isMainThread]) setUp();
